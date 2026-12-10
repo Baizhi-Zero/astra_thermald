@@ -41,6 +41,18 @@ static void handle_termination_signal(int sig) {
     g_astra_ctx.running = 0;
 }
 
+static void install_termination_signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_termination_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    sigaction(SIGINT,  &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP,  &sa, NULL);
+}
+
 static unsigned long get_process_rss_kb(void) {
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f) return 0;
@@ -54,15 +66,51 @@ static unsigned long get_process_rss_kb(void) {
     return 0;
 }
 
-static void consume_control_file(const char *node_path) {
+static void resolve_path_before_daemon(char *path_buf, size_t buf_size) {
+    if (!path_buf || path_buf[0] == '\0' || path_buf[0] == '/') return;
+
+    char resolved[PATH_MAX];
+    if (realpath(path_buf, resolved) != NULL) {
+        strncpy(path_buf, resolved, buf_size - 1);
+        path_buf[buf_size - 1] = '\0';
+        return;
+    }
+
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        char combined[PATH_MAX];
+        int n = snprintf(combined, sizeof(combined), "%s/%s", cwd, path_buf);
+        if (n > 0 && (size_t)n < sizeof(combined)) {
+            strncpy(path_buf, combined, buf_size - 1);
+            path_buf[buf_size - 1] = '\0';
+        }
+    }
+}
+
+static bool consume_control_file(const char *node_path) {
     int fd = open(node_path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-    if (fd < 0) return;
+    if (fd < 0) return false;
 
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size >= 256) {
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    if (st.st_uid != 0) {
+        ASTRA_LOG_WARN("[RUNTIME-CTRL] Rejected control file owned by non-root UID %u", (unsigned)st.st_uid);
         close(fd);
         unlink(node_path);
-        return;
+        return false;
+    }
+    if (st.st_size == 0) {
+
+        close(fd);
+        return false;
+    }
+    if (st.st_size >= 256) {
+        close(fd);
+        unlink(node_path);
+        return false;
     }
 
     char cmd[256];
@@ -70,12 +118,12 @@ static void consume_control_file(const char *node_path) {
     close(fd);
     unlink(node_path);
 
-    if (n <= 0) return;
+    if (n <= 0) return false;
     cmd[n] = '\0';
 
     char *p = cmd;
     while (*p && isspace((unsigned char)*p)) p++;
-    if (*p == '\0') return;
+    if (*p == '\0') return false;
     char *end = p + strlen(p) - 1;
     while (end > p && isspace((unsigned char)*end)) *end-- = '\0';
 
@@ -85,58 +133,61 @@ static void consume_control_file(const char *node_path) {
         g_astra_ctx.manual_mode_locked = false;
         g_astra_ctx.last_sconfig       = -1;
         ASTRA_LOG_INFO("[RUNTIME-CTRL] Switched to Dynamic Auto Scene Mode (manual lock released)");
+        return true;
     } else if (strcmp(p, "beast") == 0) {
         arbiter_clear_custom_policy();
         g_astra_ctx.auto_sconfig       = false;
         g_astra_ctx.manual_mode_locked = true;
         g_astra_ctx.active_profile     = PROFILE_BEAST_UNLOCKED;
         ASTRA_LOG_INFO("[RUNTIME-CTRL] Manually Locked Profile -> BEAST_UNLOCKED");
+        return true;
     } else if (strcmp(p, "esports") == 0) {
         arbiter_clear_custom_policy();
         g_astra_ctx.auto_sconfig       = false;
         g_astra_ctx.manual_mode_locked = true;
         g_astra_ctx.active_profile     = PROFILE_ESPORTS;
         ASTRA_LOG_INFO("[RUNTIME-CTRL] Manually Locked Profile -> ESPORTS");
-    } else if (strcmp(p, "balance") == 0 || strcmp(p, "gentle") == 0) {
+        return true;
+    } else if (strcmp(p, "balance") == 0 || strcmp(p, "balanced") == 0 || strcmp(p, "gentle") == 0) {
         arbiter_clear_custom_policy();
         g_astra_ctx.auto_sconfig       = false;
         g_astra_ctx.manual_mode_locked = true;
         g_astra_ctx.active_profile     = PROFILE_BALANCED;
         ASTRA_LOG_INFO("[RUNTIME-CTRL] Manually Locked Profile -> GENTLE_DAILY");
+        return true;
     } else if (strcmp(p, "stock") == 0) {
         arbiter_clear_custom_policy();
         g_astra_ctx.auto_sconfig       = false;
         g_astra_ctx.manual_mode_locked = true;
         g_astra_ctx.active_profile     = PROFILE_STOCK_REPLICA;
         ASTRA_LOG_INFO("[RUNTIME-CTRL] Manually Locked Profile -> STOCK_REPLICA");
+        return true;
     } else if (p[0] == '/') {
-        struct stat cst;
-        if (stat(p, &cst) == 0 && S_ISREG(cst.st_mode)) {
-            thermal_policy_t custom_policy;
-            if (conf_parser_load_file(p, &custom_policy) == 0 &&
-                arbiter_load_parsed_policy(&custom_policy) == 0) {
-                g_astra_ctx.auto_sconfig       = false;
-                g_astra_ctx.manual_mode_locked = true;
-                ASTRA_LOG_INFO("[RUNTIME-CTRL] Hot-reloaded & activated custom policy from %s", p);
-            } else {
-                ASTRA_LOG_WARN("[RUNTIME-CTRL] Custom policy %s rejected; keeping current active policy", p);
-            }
+        thermal_policy_t custom_policy;
+        if (conf_parser_load_file(p, &custom_policy) == 0 &&
+            arbiter_load_parsed_policy(&custom_policy) == 0) {
+            g_astra_ctx.auto_sconfig       = false;
+            g_astra_ctx.manual_mode_locked = true;
+            ASTRA_LOG_INFO("[RUNTIME-CTRL] Hot-reloaded & activated custom policy from %s", p);
+            return true;
         } else {
-            ASTRA_LOG_WARN("[RUNTIME-CTRL] Rejected invalid config path: %s", p);
+            ASTRA_LOG_WARN("[RUNTIME-CTRL] Custom policy %s rejected; keeping current active policy", p);
         }
     }
+    return false;
 }
 
-static void check_runtime_control_node(void) {
+static bool check_runtime_control_node(void) {
     if (access(ASTRA_CTRL_NODE_PATH, F_OK) == 0) {
-        consume_control_file(ASTRA_CTRL_NODE_PATH);
+        return consume_control_file(ASTRA_CTRL_NODE_PATH);
     }
+    return false;
 }
 
 static int setup_logfile_redirection(const char *log_filepath) {
     if (!log_filepath || log_filepath[0] == '\0') return 0;
 
-    int lfd = open(log_filepath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int lfd = open(log_filepath, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_NOFOLLOW, 0644);
     if (lfd < 0) {
         fprintf(stderr, "[ASTRA-TH] [W] Failed to open log file %s: %s\n", log_filepath, strerror(errno));
         return -errno;
@@ -172,13 +223,13 @@ static void print_usage(const char *prog) {
 int main(int argc, char **argv) {
 
     memset(&g_astra_ctx, 0, sizeof(g_astra_ctx));
-    g_astra_ctx.running             = 1;
-    g_astra_ctx.active_profile      = PROFILE_BALANCED;
-    g_astra_ctx.auto_sconfig        = true;
-    g_astra_ctx.manual_mode_locked  = false;
-    g_astra_ctx.last_sconfig        = -1;
+    g_astra_ctx.running              = 1;
+    g_astra_ctx.active_profile       = PROFILE_BALANCED;
+    g_astra_ctx.auto_sconfig         = true;
+    g_astra_ctx.manual_mode_locked   = false;
+    g_astra_ctx.last_sconfig         = -1;
     g_astra_ctx.takeover_mi_thermald = false;
-    g_astra_ctx.poll_interval_ms    = 1000;
+    g_astra_ctx.poll_interval_ms     = 1000;
 
     bool daemonize = false;
 
@@ -201,7 +252,7 @@ int main(int argc, char **argv) {
                 g_astra_ctx.auto_sconfig       = false;
                 g_astra_ctx.manual_mode_locked = true;
                 g_astra_ctx.active_profile     = PROFILE_ESPORTS;
-            } else if (strcmp(p, "balance") == 0 || strcmp(p, "gentle") == 0) {
+            } else if (strcmp(p, "balance") == 0 || strcmp(p, "balanced") == 0 || strcmp(p, "gentle") == 0) {
                 g_astra_ctx.auto_sconfig       = false;
                 g_astra_ctx.manual_mode_locked = true;
                 g_astra_ctx.active_profile     = PROFILE_BALANCED;
@@ -267,14 +318,22 @@ int main(int argc, char **argv) {
     if (daemonize && g_astra_ctx.log_path[0] == '\0') {
         strncpy(g_astra_ctx.log_path, ASTRA_DEFAULT_LOG_PATH, sizeof(g_astra_ctx.log_path) - 1);
     }
+    resolve_path_before_daemon(g_astra_ctx.config_path, sizeof(g_astra_ctx.config_path));
+    resolve_path_before_daemon(g_astra_ctx.log_path, sizeof(g_astra_ctx.log_path));
+
     if (g_astra_ctx.log_path[0] != '\0') {
         setup_logfile_redirection(g_astra_ctx.log_path);
     }
     if (daemonize) {
-
         if (daemon(0, 1) < 0) {
             ASTRA_LOG_ERROR("Failed to daemonize: %s", strerror(errno));
             return 1;
+        }
+
+        int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) {
+            (void)dup2(null_fd, STDIN_FILENO);
+            if (null_fd > STDERR_FILENO) close(null_fd);
         }
     }
 
@@ -291,9 +350,7 @@ int main(int argc, char **argv) {
         close(cpuset_fd);
     }
 
-    signal(SIGINT,  handle_termination_signal);
-    signal(SIGTERM, handle_termination_signal);
-    signal(SIGHUP,  handle_termination_signal);
+    install_termination_signals();
     atexit(astra_graceful_cleanup);
 
     ASTRA_LOG_INFO("==================================================");
@@ -342,20 +399,25 @@ int main(int argc, char **argv) {
     hook_injector_init();
     takeover_ctrl_init();
     if (g_astra_ctx.takeover_mi_thermald) {
-        takeover_engage();
+        int tk_ret = takeover_engage();
+        if (tk_ret == -EPERM) {
+
+            ASTRA_LOG_ERROR("Fatal: Takeover rejected due to permission error (-EPERM). Exiting to avoid dual-daemon conflict.");
+            astra_graceful_cleanup();
+            return 1;
+        }
     }
 
     sensor_snapshot_t snap;
-    uint32_t loop_counter       = 0;
-    uint32_t last_anomaly_mask  = 0;
-    int      prev_screen_on     = -1;
+    uint32_t loop_counter      = 0;
+    uint32_t last_anomaly_mask = 0;
+    int      prev_screen_on    = -1;
 
     ASTRA_LOG_INFO("Entering Autonomous Governance Loop (Interval: %u ms)...",
                    g_astra_ctx.poll_interval_ms);
 
     while (g_astra_ctx.running) {
-
-        check_runtime_control_node();
+        bool ctrl_changed = check_runtime_control_node();
 
         int screen_on = takeover_read_screen_state();
         bool screen_changed = (prev_screen_on != -1 && screen_on != prev_screen_on);
@@ -371,6 +433,7 @@ int main(int argc, char **argv) {
             int cur_scfg = takeover_read_sconfig();
             if (cur_scfg >= 0 && cur_scfg != g_astra_ctx.last_sconfig) {
                 g_astra_ctx.last_sconfig = cur_scfg;
+                ctrl_changed = true;
                 if (takeover_is_game_scene(cur_scfg)) {
                     g_astra_ctx.active_profile = PROFILE_ESPORTS;
                     ASTRA_LOG_INFO("[DYNAMIC-SCENE] Game Scene Detected (sconfig=%d, %s)! Transition -> ESPORTS Profile",
@@ -396,7 +459,11 @@ int main(int argc, char **argv) {
             }
 
             int32_t virt_t = virtual_synth_compute(&snap);
-            virt_t = sensor_hub_cross_validate(&snap, virt_t);
+            bool xval_corrected = false;
+            virt_t = sensor_hub_cross_validate(&snap, virt_t, &xval_corrected);
+            if (xval_corrected) {
+                virtual_synth_sync_smoothed(virt_t);
+            }
 
             if (g_astra_ctx.takeover_mi_thermald) {
                 takeover_publish_board_temp(virt_t);
@@ -404,23 +471,29 @@ int main(int argc, char **argv) {
 
             safety_guard_evaluate(&snap, virt_t);
 
-            if (screen_on > 0 || virt_t >= 40000 || screen_changed || arbiter_has_active_limits()) {
-                arbiter_voting_dispatch(g_astra_ctx.active_profile, virt_t);
+            bool need_dispatch = (screen_on > 0) || (virt_t >= 40000) || screen_changed || ctrl_changed ||
+                                 arbiter_has_active_limits() ||
+                                 (g_astra_ctx.active_profile == PROFILE_STOCK_REPLICA) ||
+                                 arbiter_get_state()->using_custom_policy ||
+                                 (loop_counter % 5 == 0);
+            if (need_dispatch) {
+                arbiter_voting_dispatch(g_astra_ctx.active_profile, &snap, virt_t);
             }
 
             hook_sync_to_kernel_lkm(g_astra_ctx.active_profile);
 
-            if (screen_on == 0 && !arbiter_has_active_limits()) {
+            if (screen_on == 0 && !arbiter_has_active_limits() && current_sleep_ms < 3000) {
                 current_sleep_ms = 3000;
             }
 
             if (++loop_counter % 5 == 0) {
                 unsigned long rss_kb = get_process_rss_kb();
                 const arbiter_state_t *ast = arbiter_get_state();
-                ASTRA_LOG_INFO("[HEARTBEAT] Virt: %.1f°C | Batt: %.1f°C | Quiet: %.1f°C | FCC: %d mA | scfg: %d | Profile: %s (%s) | Screen: %s | Glitches: %u | Cores: %s | MemRSS: %lu KB",
+                ASTRA_LOG_INFO("[HEARTBEAT] Virt: %.1f°C | Batt: %.1f°C | Quiet: %.1f°C | CoreMax: %.1f°C | FCC: %d mA | scfg: %d | Profile: %s (%s) | Screen: %s | Glitches: %u | Cores: %s | MemRSS: %lu KB",
                                virt_t / 1000.0f,
                                snap.temp_battery / 1000.0f,
                                snap.temp_quiet / 1000.0f,
+                               snap.temp_cpu_core_max / 1000.0f,
                                safety_guard_get_state()->current_fcc_limit_ma,
                                g_astra_ctx.last_sconfig,
                                ast->active_profile_name,
@@ -438,15 +511,19 @@ int main(int argc, char **argv) {
                         fflush(stdout);
                         fflush(stderr);
                         if (ftruncate(STDOUT_FILENO, 0) == 0) {
-                            (void)lseek(STDOUT_FILENO, 0, SEEK_SET);
-                            ASTRA_LOG_INFO("[LOG-MAINT] Log file exceeded 1MB; cleanly truncated and reset to offset 0.");
+                            ASTRA_LOG_INFO("[LOG-MAINT] Log file exceeded 1MB; truncated cleanly under O_APPEND.");
                         }
                     }
                 }
             }
         }
 
-        usleep(current_sleep_ms * 1000);
+        if (!g_astra_ctx.running) break;
+
+        struct timespec req;
+        req.tv_sec  = (time_t)(current_sleep_ms / 1000u);
+        req.tv_nsec = (long)((current_sleep_ms % 1000u) * 1000000u);
+        (void)nanosleep(&req, NULL);
     }
 
     astra_graceful_cleanup();

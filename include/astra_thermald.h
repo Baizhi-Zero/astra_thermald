@@ -23,7 +23,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
-#define ASTRA_THERMALD_VERSION "2.1.0-hardened"
+#define ASTRA_THERMALD_VERSION "2.2.0-hardened"
 #define ASTRA_LOG_TAG          "AstraThermald"
 
 #define ASTRA_MOD_DIR          "/data/local/tmp"
@@ -47,11 +47,19 @@ typedef struct {
     int last_sconfig;
     bool takeover_mi_thermald;
     uint32_t poll_interval_ms;
-    char config_path[256];
-    char log_path[256];
+    char config_path[PATH_MAX];
+    char log_path[PATH_MAX];
 } astra_context_t;
 
 extern astra_context_t g_astra_ctx;
+
+static inline void astra_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
 
 static inline bool astra_parse_int32_strict(const char *str, int32_t *out_val) {
     if (!str || !out_val) return false;

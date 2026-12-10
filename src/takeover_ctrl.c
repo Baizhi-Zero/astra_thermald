@@ -10,9 +10,10 @@
 #include <sys/system_properties.h>
 
 static takeover_status_t s_status = { false, false, false, false, -1 };
-static int s_fd_sconfig    = -1;
-static int s_fd_screen     = -1;
-static int s_fd_board_temp = -1;
+static int     s_fd_sconfig                 = -1;
+static int     s_fd_screen                  = -1;
+static int     s_fd_board_temp              = -1;
+static int32_t s_last_published_board_temp  = INT32_MIN;
 
 static svc_state_t query_mi_thermald_state(void) {
     char val[PROP_VALUE_MAX] = "";
@@ -37,8 +38,12 @@ static int control_mi_thermald_and_wait(bool stop_req, uint32_t timeout_ms) {
         return -EPERM;
     }
 
+    if (stop_req) {
+        s_status.we_stopped_service = true;
+    }
+
     uint32_t elapsed = 0;
-    const uint32_t step_ms = 20;
+    const uint32_t step_ms = 25;
     while (elapsed < timeout_ms) {
         svc_state_t cur = query_mi_thermald_state();
         if (cur == desired) {
@@ -53,7 +58,8 @@ static int control_mi_thermald_and_wait(bool stop_req, uint32_t timeout_ms) {
 
 int takeover_ctrl_init(void) {
     memset(&s_status, 0, sizeof(s_status));
-    s_status.last_sconfig = -1;
+    s_status.last_sconfig       = -1;
+    s_last_published_board_temp = INT32_MIN;
 
     svc_state_t init_st = query_mi_thermald_state();
     if (init_st != SVC_STATE_UNKNOWN) {
@@ -87,25 +93,27 @@ int takeover_engage(void) {
     }
 
     ASTRA_LOG_INFO("Engaging Astra Takeover Sequence: Requesting init ctl.stop mi_thermald...");
-    int ret = control_mi_thermald_and_wait(true, 600);
+    int ret = control_mi_thermald_and_wait(true, 1500);
     if (ret == 0) {
         s_status.mi_thermald_stopped = true;
-        s_status.we_stopped_service  = true;
         ASTRA_LOG_INFO("Verified init.svc.mi_thermald == stopped. AstraThermald now in full command.");
         return 0;
     }
 
     s_status.mi_thermald_stopped = false;
-    ASTRA_LOG_ERROR("Takeover verification failed: mi_thermald did not reach stopped state (err=%d)!", ret);
+    if (ret == -ETIMEDOUT) {
+        ASTRA_LOG_WARN("Takeover stop command dispatched (we_stopped_service=true), waiting for mi_thermald shutdown to finish...");
+    } else {
+        ASTRA_LOG_ERROR("Takeover failed: unable to dispatch ctl.stop mi_thermald (err=%d)!", ret);
+    }
     return ret;
 }
 
 void takeover_release(void) {
-
     if (g_astra_ctx.takeover_mi_thermald && s_status.we_stopped_service) {
         if (!s_status.initial_state_captured || s_status.initial_was_running) {
             ASTRA_LOG_INFO("Releasing Astra Takeover: Restoring official mi_thermald service...");
-            if (control_mi_thermald_and_wait(false, 600) == 0) {
+            if (control_mi_thermald_and_wait(false, 1000) == 0) {
                 ASTRA_LOG_INFO("Verified official mi_thermald service is running again.");
             } else {
                 ASTRA_LOG_WARN("Requested ctl.start mi_thermald, waiting for init confirmation.");
@@ -114,6 +122,7 @@ void takeover_release(void) {
         s_status.we_stopped_service = false;
     }
     s_status.mi_thermald_stopped = (query_mi_thermald_state() == SVC_STATE_STOPPED);
+    s_last_published_board_temp  = INT32_MIN;
 
     if (s_fd_sconfig >= 0) {
         close(s_fd_sconfig);
@@ -173,7 +182,6 @@ bool takeover_ensure_suppressed(void) {
         return true;
     }
     if (st == SVC_STATE_UNKNOWN) {
-
         s_status.mi_thermald_stopped = false;
         return false;
     }
@@ -181,7 +189,6 @@ bool takeover_ensure_suppressed(void) {
     ASTRA_LOG_WARN("[TAKEOVER-GUARD] mi_thermald detected in state=%d! Suppressing via init ctl.stop...", (int)st);
     if (control_mi_thermald_and_wait(true, 400) == 0) {
         s_status.mi_thermald_stopped = true;
-        s_status.we_stopped_service  = true;
         return true;
     }
 
@@ -298,6 +305,14 @@ const char *takeover_get_scene_desc(int sconfig) {
 }
 
 int takeover_publish_board_temp(int32_t temp_mc) {
+    if (s_last_published_board_temp != INT32_MIN) {
+        int32_t diff = temp_mc - s_last_published_board_temp;
+        if (diff < 0) diff = -diff;
+        if (diff < 100) {
+            return 0;
+        }
+    }
+
     if (s_fd_board_temp < 0) {
         s_fd_board_temp = open("/sys/class/thermal/thermal_message/board_sensor_temp", O_WRONLY);
         if (s_fd_board_temp < 0) return -errno;
@@ -314,5 +329,7 @@ int takeover_publish_board_temp(int32_t temp_mc) {
         s_fd_board_temp = -1;
         return -EIO;
     }
+
+    s_last_published_board_temp = temp_mc;
     return 0;
 }

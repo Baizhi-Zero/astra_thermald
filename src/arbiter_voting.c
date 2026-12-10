@@ -10,11 +10,13 @@
 
 #define PATH_CPU_LIMITS         "/sys/class/thermal/thermal_message/cpu_limits"
 #define PATH_THERMAL_BRIGHTNESS "/sys/class/thermal/thermal_message/thermal_max_brightness"
+#define MIN_VALID_CPU_FREQ_KHZ  300000
 
 static arbiter_state_t s_state;
-static int s_fd_cpu_limits = -1;
-static int s_fd_gpu_cdev   = -1;
-static int s_fd_brightness = -1;
+static int  s_fd_cpu_limits = -1;
+static int  s_fd_gpu_cdev   = -1;
+static int  s_fd_brightness = -1;
+static int  s_fd_cpu_online[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static char s_gpu_cdev_cur_path[64] = "";
 
 static int32_t s_full_cpu_khz[4] = { 2265600, 3148800, 2956800, 3302400 };
@@ -23,25 +25,25 @@ static int32_t s_applied_cpu_khz[4] = { -1, -1, -1, -1 };
 static int32_t s_applied_gpu_level  = -1;
 static int32_t s_applied_brightness = -1;
 
-static int32_t  s_initial_gpu_level       = 0;
-static bool     s_initial_gpu_captured    = false;
-static int32_t  s_initial_brightness      = 0;
-static bool     s_initial_bright_captured = false;
-static uint8_t  s_initial_cpu_online[8]   = { 1, 1, 1, 1, 1, 1, 1, 1 };
+static int32_t  s_initial_gpu_level        = 0;
+static bool     s_initial_gpu_captured     = false;
+static int32_t  s_initial_brightness       = 0;
+static bool     s_initial_bright_captured  = false;
+static uint8_t  s_initial_cpu_online[8]    = { 1, 1, 1, 1, 1, 1, 1, 1 };
 static uint32_t s_cpu_online_modified_mask = 0;
-static bool     s_cpu_limits_modified     = false;
-static bool     s_gpu_cdev_modified       = false;
-static bool     s_brightness_modified     = false;
+static bool     s_cpu_limits_modified      = false;
+static bool     s_gpu_cdev_modified        = false;
+static bool     s_brightness_modified      = false;
 
 static thermal_policy_t s_parsed_policy;
 static bool s_has_parsed_policy = false;
 
-static arbiter_stepwise_device_t s_dev_c0;
-static arbiter_stepwise_device_t s_dev_c1;
-static arbiter_stepwise_device_t s_dev_c2;
-static arbiter_stepwise_device_t s_dev_c3;
-static arbiter_stepwise_device_t s_dev_gpu;
-static arbiter_stepwise_device_t s_dev_brightness;
+static arbiter_device_slot_t s_slot_c0;
+static arbiter_device_slot_t s_slot_c1;
+static arbiter_device_slot_t s_slot_c2;
+static arbiter_device_slot_t s_slot_c3;
+static arbiter_device_slot_t s_slot_gpu;
+static arbiter_device_slot_t s_slot_brightness;
 
 static uint64_t s_last_dispatch_ms = 0;
 
@@ -149,6 +151,9 @@ static void probe_hardware_topology_and_initial_state(void) {
         } else {
             s_initial_cpu_online[i] = 1;
         }
+        if (i >= 1) {
+            s_fd_cpu_online[i] = open(path, O_RDWR);
+        }
     }
 
     int32_t init_br = 0;
@@ -164,13 +169,23 @@ int arbiter_force_cores_online(void) {
     bool all_online = true;
 
     for (int i = 1; i < 8; i++) {
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", i);
-        int fd = open(path, O_RDWR);
-        if (fd < 0) {
-            int32_t ro_on = 0;
-            if (!read_file_int32(path, &ro_on) || ro_on != 1) {
-                all_online = false;
+        if (s_fd_cpu_online[i] < 0) {
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", i);
+            s_fd_cpu_online[i] = open(path, O_RDWR);
+            if (s_fd_cpu_online[i] < 0) {
+                int32_t ro_on = 0;
+                if (!read_file_int32(path, &ro_on) || ro_on != 1) {
+                    all_online = false;
+                }
+                continue;
             }
+        }
+
+        int fd = s_fd_cpu_online[i];
+        if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE && errno != EINVAL) {
+            close(fd);
+            s_fd_cpu_online[i] = -1;
+            all_online = false;
             continue;
         }
 
@@ -179,9 +194,9 @@ int arbiter_force_cores_online(void) {
             if (lseek(fd, 0, SEEK_SET) >= 0 || errno == ESPIPE || errno == EINVAL) {
                 ssize_t w = write(fd, "1\n", 2);
                 if (w == 2) {
-
                     char verify_buf[8] = {0};
-                    if (lseek(fd, 0, SEEK_SET) >= 0 && read(fd, verify_buf, sizeof(verify_buf) - 1) > 0 &&
+                    if (lseek(fd, 0, SEEK_SET) >= 0 &&
+                        read(fd, verify_buf, sizeof(verify_buf) - 1) > 0 &&
                         verify_buf[0] == '1') {
                         s_cpu_online_modified_mask |= (1u << i);
                         ASTRA_LOG_WARN("[ARBITER] Unplugged CPU core detected! Revived & verified cpu%d online", i);
@@ -189,15 +204,20 @@ int arbiter_force_cores_online(void) {
                         all_online = false;
                     }
                 } else {
+                    close(fd);
+                    s_fd_cpu_online[i] = -1;
                     all_online = false;
                 }
             } else {
                 all_online = false;
             }
-        } else if (n <= 0 || status[0] != '1') {
+        } else if (n <= 0) {
+            close(fd);
+            s_fd_cpu_online[i] = -1;
+            all_online = false;
+        } else if (status[0] != '1') {
             all_online = false;
         }
-        close(fd);
     }
 
     s_state.hotplug_locked_online = all_online;
@@ -205,6 +225,8 @@ int arbiter_force_cores_online(void) {
 }
 
 static int apply_cpu_cluster_limit(const char *cluster_dev, int32_t freq_khz) {
+    if (freq_khz < MIN_VALID_CPU_FREQ_KHZ) return -EINVAL;
+
     if (s_fd_cpu_limits < 0) {
         s_fd_cpu_limits = open(PATH_CPU_LIMITS, O_RDWR);
         if (s_fd_cpu_limits < 0) return -errno;
@@ -223,7 +245,6 @@ static int apply_cpu_cluster_limit(const char *cluster_dev, int32_t freq_khz) {
 }
 
 static int apply_gpu_level(int32_t level) {
-
     if (level < 0) level = 0;
     if (s_state.gpu_max_state > 0 && level > s_state.gpu_max_state) {
         level = s_state.gpu_max_state;
@@ -269,21 +290,77 @@ static int apply_brightness_limit(int32_t limit_val) {
     return 0;
 }
 
-static void finalize_device_thresholds(arbiter_stepwise_device_t *dev, int32_t max_hw_cap) {
-    if (!dev || dev->num_tiers <= 0) {
-        if (dev) dev->emergency_temp_mc = DEFAULT_EMERGENCY_TEMP_MC;
-        return;
+static arbiter_sensor_src_t map_sensor_name_to_src(const char *sensor_name) {
+    if (!sensor_name || sensor_name[0] == '\0') return SENSOR_SRC_VIRTUAL;
+    if (strncasecmp(sensor_name, "VIRTUAL", 7) == 0) return SENSOR_SRC_VIRTUAL;
+    if (strcmp(sensor_name, "battery") == 0 || strcmp(sensor_name, "batt_therm") == 0) return SENSOR_SRC_BATTERY;
+    if (strcmp(sensor_name, "quiet_therm") == 0) return SENSOR_SRC_QUIET;
+    if (strcmp(sensor_name, "cpu_therm") == 0) return SENSOR_SRC_CPU_THERM;
+    if (strncmp(sensor_name, "cpu-2-", 6) == 0 || strncmp(sensor_name, "cpu-1-", 6) == 0 ||
+        strstr(sensor_name, "tsens") != NULL) {
+        return SENSOR_SRC_CPU_CORE;
     }
+    if (strcmp(sensor_name, "pa_therm0") == 0) return SENSOR_SRC_PA0;
+    if (strcmp(sensor_name, "pa_therm1") == 0) return SENSOR_SRC_PA1;
+    if (strcmp(sensor_name, "charger_therm0") == 0) return SENSOR_SRC_CHARGER;
+    if (strcmp(sensor_name, "wifi_therm") == 0) return SENSOR_SRC_WIFI;
+    return SENSOR_SRC_VIRTUAL;
+}
+
+static int32_t resolve_rule_temperature(arbiter_sensor_src_t src, const sensor_snapshot_t *snap, int32_t virtual_temp) {
+    if (!snap) return virtual_temp;
+    switch (src) {
+        case SENSOR_SRC_BATTERY:   return snap->temp_battery;
+        case SENSOR_SRC_QUIET:     return snap->temp_quiet;
+        case SENSOR_SRC_CPU_THERM: return snap->temp_cpu;
+        case SENSOR_SRC_CPU_CORE:  return (snap->valid_mask & SENSOR_VALID_CPU_CORE) ? snap->temp_cpu_core_max : snap->temp_cpu;
+        case SENSOR_SRC_PA0:       return snap->temp_pa0;
+        case SENSOR_SRC_PA1:       return snap->temp_pa1;
+        case SENSOR_SRC_CHARGER:   return snap->temp_charger0;
+        case SENSOR_SRC_WIFI:      return snap->temp_wifi;
+        case SENSOR_SRC_VIRTUAL:
+        default:                   return virtual_temp;
+    }
+}
+
+static bool validate_and_finalize_rule(arbiter_stepwise_device_t *dev,
+                                       int32_t min_hw_cap,
+                                       int32_t max_hw_cap,
+                                       bool reject_above_max) {
+    if (!dev || dev->num_tiers <= 0 || dev->num_tiers > ARBITER_MAX_TIERS) {
+        return false;
+    }
+
     for (int i = 0; i < dev->num_tiers; i++) {
-        if (max_hw_cap > 0 && dev->target[i] > max_hw_cap) {
-            dev->target[i] = max_hw_cap;
+        if (i > 0) {
+            if (dev->trig[i] <= dev->trig[i - 1] || dev->clr[i] <= dev->clr[i - 1]) {
+                ASTRA_LOG_WARN("[ARBITER] Rule for '%s' rejected: non-monotonic thresholds at tier %d (trig:%d<=%d or clr:%d<=%d)",
+                               dev->device_name, i, dev->trig[i], dev->trig[i - 1], dev->clr[i], dev->clr[i - 1]);
+                return false;
+            }
         }
         if (dev->clr[i] >= dev->trig[i]) {
             dev->clr[i] = dev->trig[i] - 1000;
         }
+        if (dev->target[i] < min_hw_cap) {
+            ASTRA_LOG_WARN("[ARBITER] Rule for '%s' rejected: target[%d]=%d below min bound %d",
+                           dev->device_name, i, dev->target[i], min_hw_cap);
+            return false;
+        }
+        if (max_hw_cap > 0 && dev->target[i] > max_hw_cap) {
+            if (reject_above_max) {
+                ASTRA_LOG_WARN("[ARBITER] Rule for '%s' rejected: target[%d]=%d exceeds max_state %d (unit mismatch, refusing to clamp to deepest throttle)",
+                               dev->device_name, i, dev->target[i], max_hw_cap);
+                return false;
+            }
+            dev->target[i] = max_hw_cap;
+        }
     }
+
     int32_t top_trig = dev->trig[dev->num_tiers - 1];
-    dev->emergency_temp_mc = (top_trig > DEFAULT_EMERGENCY_TEMP_MC) ? top_trig : DEFAULT_EMERGENCY_TEMP_MC;
+    int32_t base_emerg = (dev->sensor_src == SENSOR_SRC_CPU_CORE) ? CORE_JUNCTION_TRIP_MC : DEFAULT_EMERGENCY_TEMP_MC;
+    dev->emergency_temp_mc = (top_trig > base_emerg) ? top_trig : base_emerg;
+    return true;
 }
 
 static int32_t evaluate_stepwise(arbiter_stepwise_device_t *dev, int32_t temp, uint32_t dt_ms, int32_t fallback_target) {
@@ -306,7 +383,9 @@ static int32_t evaluate_stepwise(arbiter_stepwise_device_t *dev, int32_t temp, u
         dev->cool_dwell_ms = 0;
         dev->hot_dwell_ms += dt_ms;
         if (dev->hot_dwell_ms >= req_up_ms) {
-            dev->current_tier++;
+            while (dev->current_tier < dev->num_tiers && temp >= dev->trig[dev->current_tier]) {
+                dev->current_tier++;
+            }
             dev->hot_dwell_ms = 0;
             ASTRA_LOG_INFO("[CHRONO-STEP] %s Escalated to Tier %d (target=%d) after %u ms dwell",
                            dev->device_name, dev->current_tier,
@@ -341,237 +420,165 @@ static int32_t evaluate_stepwise(arbiter_stepwise_device_t *dev, int32_t temp, u
     return dev->target[dev->current_tier - 1];
 }
 
-static void reset_all_devices(void) {
-    memset(&s_dev_c0, 0, sizeof(s_dev_c0));
-    memset(&s_dev_c1, 0, sizeof(s_dev_c1));
-    memset(&s_dev_c2, 0, sizeof(s_dev_c2));
-    memset(&s_dev_c3, 0, sizeof(s_dev_c3));
-    memset(&s_dev_gpu, 0, sizeof(s_dev_gpu));
-    memset(&s_dev_brightness, 0, sizeof(s_dev_brightness));
+static void reset_all_slots(void) {
+    memset(&s_slot_c0, 0, sizeof(s_slot_c0));
+    memset(&s_slot_c1, 0, sizeof(s_slot_c1));
+    memset(&s_slot_c2, 0, sizeof(s_slot_c2));
+    memset(&s_slot_c3, 0, sizeof(s_slot_c3));
+    memset(&s_slot_gpu, 0, sizeof(s_slot_gpu));
+    memset(&s_slot_brightness, 0, sizeof(s_slot_brightness));
+}
 
-    strncpy(s_dev_c0.device_name, "cpu0", sizeof(s_dev_c0.device_name) - 1);
-    strncpy(s_dev_c1.device_name, "cpu2", sizeof(s_dev_c1.device_name) - 1);
-    strncpy(s_dev_c2.device_name, "cpu5", sizeof(s_dev_c2.device_name) - 1);
-    strncpy(s_dev_c3.device_name, "cpu7", sizeof(s_dev_c3.device_name) - 1);
-    strncpy(s_dev_gpu.device_name, "gpu", sizeof(s_dev_gpu.device_name) - 1);
-    strncpy(s_dev_brightness.device_name, "brightness", sizeof(s_dev_brightness.device_name) - 1);
+static bool append_rule_to_slot(arbiter_device_slot_t *slot,
+                                const char *dev_name,
+                                arbiter_sensor_src_t sensor_src,
+                                int num_tiers,
+                                const int32_t *trig,
+                                const int32_t *clr,
+                                const int32_t *target,
+                                uint32_t up_ms,
+                                uint32_t down_ms,
+                                int32_t min_cap,
+                                int32_t max_cap,
+                                bool reject_above_max) {
+    if (!slot || slot->count >= ARBITER_MAX_RULES_PER_DEV || num_tiers <= 0 || num_tiers > ARBITER_MAX_TIERS) {
+        return false;
+    }
+    arbiter_stepwise_device_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    strncpy(tmp.device_name, dev_name, sizeof(tmp.device_name) - 1);
+    tmp.sensor_src        = sensor_src;
+    tmp.num_tiers         = num_tiers;
+    tmp.dwell_up_req_ms   = up_ms;
+    tmp.dwell_down_req_ms = down_ms;
+    memcpy(tmp.trig, trig, (size_t)num_tiers * sizeof(int32_t));
+    memcpy(tmp.clr, clr, (size_t)num_tiers * sizeof(int32_t));
+    memcpy(tmp.target, target, (size_t)num_tiers * sizeof(int32_t));
+
+    if (!validate_and_finalize_rule(&tmp, min_cap, max_cap, reject_above_max)) {
+        return false;
+    }
+    slot->rules[slot->count++] = tmp;
+    return true;
+}
+
+static inline int32_t get_effective_gpu_max_state(void) {
+    return (s_state.gpu_max_state > 0) ? s_state.gpu_max_state : 11;
 }
 
 static void init_gentle_daily_profile(void) {
-    reset_all_devices();
+    reset_all_slots();
 
-    s_dev_c3.num_tiers = 6;
-    s_dev_c3.dwell_up_req_ms   = 3000;
-    s_dev_c3.dwell_down_req_ms = 2000;
-    int32_t c3_trig[]   = { 42000, 44000, 45500, 47000, 48500, 50000 };
-    int32_t c3_clr[]    = { 40500, 42500, 44000, 45500, 47000, 48500 };
-    int32_t c3_target[] = { 3187200, 2976000, 2745600, 2496000, 2246400, 2035200 };
-    memcpy(s_dev_c3.trig, c3_trig, sizeof(c3_trig));
-    memcpy(s_dev_c3.clr, c3_clr, sizeof(c3_clr));
-    memcpy(s_dev_c3.target, c3_target, sizeof(c3_target));
-    finalize_device_thresholds(&s_dev_c3, s_full_cpu_khz[3]);
+    const int32_t c3_trig[]   = { 42000, 44000, 45500, 47000, 48500, 50000 };
+    const int32_t c3_clr[]    = { 40500, 42500, 44000, 45500, 47000, 48500 };
+    const int32_t c3_target[] = { 3187200, 2976000, 2745600, 2496000, 2246400, 2035200 };
+    append_rule_to_slot(&s_slot_c3, "cpu7", SENSOR_SRC_VIRTUAL, 6, c3_trig, c3_clr, c3_target,
+                        3000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[3], false);
 
-    s_dev_c2.num_tiers = 6;
-    s_dev_c2.dwell_up_req_ms   = 3000;
-    s_dev_c2.dwell_down_req_ms = 2000;
-    int32_t c2_trig[]   = { 42000, 44000, 45500, 47000, 48500, 50000 };
-    int32_t c2_clr[]    = { 40500, 42500, 44000, 45500, 47000, 48500 };
-    int32_t c2_target[] = { 2841600, 2707200, 2476800, 2323200, 2112000, 1920000 };
-    memcpy(s_dev_c2.trig, c2_trig, sizeof(c2_trig));
-    memcpy(s_dev_c2.clr, c2_clr, sizeof(c2_clr));
-    memcpy(s_dev_c2.target, c2_target, sizeof(c2_target));
-    finalize_device_thresholds(&s_dev_c2, s_full_cpu_khz[2]);
+    const int32_t c2_target[] = { 2841600, 2707200, 2476800, 2323200, 2112000, 1920000 };
+    append_rule_to_slot(&s_slot_c2, "cpu5", SENSOR_SRC_VIRTUAL, 6, c3_trig, c3_clr, c2_target,
+                        3000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[2], false);
 
-    s_dev_c1.num_tiers = 6;
-    s_dev_c1.dwell_up_req_ms   = 3000;
-    s_dev_c1.dwell_down_req_ms = 2000;
-    int32_t c1_target[] = { 2956800, 2707200, 2476800, 2323200, 2112000, 1920000 };
-    memcpy(s_dev_c1.trig, c2_trig, sizeof(c2_trig));
-    memcpy(s_dev_c1.clr, c2_clr, sizeof(c2_clr));
-    memcpy(s_dev_c1.target, c1_target, sizeof(c1_target));
-    finalize_device_thresholds(&s_dev_c1, s_full_cpu_khz[1]);
+    const int32_t c1_target[] = { 2956800, 2707200, 2476800, 2323200, 2112000, 1920000 };
+    append_rule_to_slot(&s_slot_c1, "cpu2", SENSOR_SRC_VIRTUAL, 6, c3_trig, c3_clr, c1_target,
+                        3000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[1], false);
 
-    s_dev_c0.num_tiers = 4;
-    s_dev_c0.dwell_up_req_ms   = 4000;
-    s_dev_c0.dwell_down_req_ms = 2000;
-    int32_t c0_trig[]   = { 43000, 45000, 47000, 49000 };
-    int32_t c0_clr[]    = { 41500, 43500, 45500, 47500 };
-    int32_t c0_target[] = { 2016000, 1900800, 1785600, 1670400 };
-    memcpy(s_dev_c0.trig, c0_trig, sizeof(c0_trig));
-    memcpy(s_dev_c0.clr, c0_clr, sizeof(c0_clr));
-    memcpy(s_dev_c0.target, c0_target, sizeof(c0_target));
-    finalize_device_thresholds(&s_dev_c0, s_full_cpu_khz[0]);
+    const int32_t c0_trig[]   = { 43000, 45000, 47000, 49000 };
+    const int32_t c0_clr[]    = { 41500, 43500, 45500, 47500 };
+    const int32_t c0_target[] = { 2016000, 1900800, 1785600, 1670400 };
+    append_rule_to_slot(&s_slot_c0, "cpu0", SENSOR_SRC_VIRTUAL, 4, c0_trig, c0_clr, c0_target,
+                        4000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[0], false);
 
-    s_dev_gpu.num_tiers = 4;
-    s_dev_gpu.dwell_up_req_ms   = 3000;
-    s_dev_gpu.dwell_down_req_ms = 2000;
-    int32_t gpu_trig[]   = { 44000, 46500, 48500, 50500 };
-    int32_t gpu_clr[]    = { 42500, 45000, 47000, 49000 };
-    int32_t gpu_target[] = { 1, 2, 3, 4 };
-    memcpy(s_dev_gpu.trig, gpu_trig, sizeof(gpu_trig));
-    memcpy(s_dev_gpu.clr, gpu_clr, sizeof(gpu_clr));
-    memcpy(s_dev_gpu.target, gpu_target, sizeof(gpu_target));
-    finalize_device_thresholds(&s_dev_gpu, s_state.gpu_max_state);
+    const int32_t gpu_trig[]   = { 44000, 46500, 48500, 50500 };
+    const int32_t gpu_clr[]    = { 42500, 45000, 47000, 49000 };
+    const int32_t gpu_target[] = { 1, 2, 3, 4 };
+    append_rule_to_slot(&s_slot_gpu, "gpu", SENSOR_SRC_VIRTUAL, 4, gpu_trig, gpu_clr, gpu_target,
+                        3000, 2000, 0, get_effective_gpu_max_state(), false);
 }
 
 static void init_esports_aggressive_profile(void) {
-    reset_all_devices();
+    reset_all_slots();
 
-    s_dev_c3.num_tiers = 5;
-    s_dev_c3.dwell_up_req_ms   = 4000;
-    s_dev_c3.dwell_down_req_ms = 2000;
-    int32_t c3_trig[]   = { 44000, 46500, 49000, 51500, 54000 };
-    int32_t c3_clr[]    = { 42000, 44500, 47000, 49500, 52000 };
-    int32_t c3_target[] = { 3187200, 2976000, 2745600, 2496000, 2246400 };
-    memcpy(s_dev_c3.trig, c3_trig, sizeof(c3_trig));
-    memcpy(s_dev_c3.clr, c3_clr, sizeof(c3_clr));
-    memcpy(s_dev_c3.target, c3_target, sizeof(c3_target));
-    finalize_device_thresholds(&s_dev_c3, s_full_cpu_khz[3]);
+    const int32_t c3_trig[]   = { 44000, 46500, 49000, 51500, 54000 };
+    const int32_t c3_clr[]    = { 42000, 44500, 47000, 49500, 52000 };
+    const int32_t c3_target[] = { 3187200, 2976000, 2745600, 2496000, 2246400 };
+    append_rule_to_slot(&s_slot_c3, "cpu7", SENSOR_SRC_VIRTUAL, 5, c3_trig, c3_clr, c3_target,
+                        4000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[3], false);
 
-    s_dev_c2.num_tiers = 5;
-    s_dev_c2.dwell_up_req_ms   = 4000;
-    s_dev_c2.dwell_down_req_ms = 2000;
-    int32_t c2_trig[]   = { 44000, 46500, 49000, 51500, 54000 };
-    int32_t c2_clr[]    = { 42000, 44500, 47000, 49500, 52000 };
-    int32_t c2_target[] = { 2841600, 2707200, 2592000, 2323200, 2112000 };
-    memcpy(s_dev_c2.trig, c2_trig, sizeof(c2_trig));
-    memcpy(s_dev_c2.clr, c2_clr, sizeof(c2_clr));
-    memcpy(s_dev_c2.target, c2_target, sizeof(c2_target));
-    finalize_device_thresholds(&s_dev_c2, s_full_cpu_khz[2]);
+    const int32_t c2_target[] = { 2841600, 2707200, 2592000, 2323200, 2112000 };
+    append_rule_to_slot(&s_slot_c2, "cpu5", SENSOR_SRC_VIRTUAL, 5, c3_trig, c3_clr, c2_target,
+                        4000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[2], false);
 
-    s_dev_c1.num_tiers = 5;
-    s_dev_c1.dwell_up_req_ms   = 4000;
-    s_dev_c1.dwell_down_req_ms = 2000;
-    int32_t c1_target[] = { 3014400, 2841600, 2611200, 2323200, 2112000 };
-    memcpy(s_dev_c1.trig, c2_trig, sizeof(c2_trig));
-    memcpy(s_dev_c1.clr, c2_clr, sizeof(c2_clr));
-    memcpy(s_dev_c1.target, c1_target, sizeof(c1_target));
-    finalize_device_thresholds(&s_dev_c1, s_full_cpu_khz[1]);
+    const int32_t c1_target[] = { 3014400, 2841600, 2611200, 2323200, 2112000 };
+    append_rule_to_slot(&s_slot_c1, "cpu2", SENSOR_SRC_VIRTUAL, 5, c3_trig, c3_clr, c1_target,
+                        4000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[1], false);
 
-    s_dev_c0.num_tiers = 3;
-    s_dev_c0.dwell_up_req_ms   = 4000;
-    s_dev_c0.dwell_down_req_ms = 2000;
-    int32_t c0_trig[]   = { 46500, 49000, 51500 };
-    int32_t c0_clr[]    = { 44500, 47000, 49500 };
-    int32_t c0_target[] = { 2016000, 1900800, 1785600 };
-    memcpy(s_dev_c0.trig, c0_trig, sizeof(c0_trig));
-    memcpy(s_dev_c0.clr, c0_clr, sizeof(c0_clr));
-    memcpy(s_dev_c0.target, c0_target, sizeof(c0_target));
-    finalize_device_thresholds(&s_dev_c0, s_full_cpu_khz[0]);
+    const int32_t c0_trig[]   = { 46500, 49000, 51500 };
+    const int32_t c0_clr[]    = { 44500, 47000, 49500 };
+    const int32_t c0_target[] = { 2016000, 1900800, 1785600 };
+    append_rule_to_slot(&s_slot_c0, "cpu0", SENSOR_SRC_VIRTUAL, 3, c0_trig, c0_clr, c0_target,
+                        4000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[0], false);
 
-    s_dev_gpu.num_tiers = 3;
-    s_dev_gpu.dwell_up_req_ms   = 3000;
-    s_dev_gpu.dwell_down_req_ms = 2000;
-    int32_t gpu_trig[]   = { 45000, 48000, 51000 };
-    int32_t gpu_clr[]    = { 43000, 46000, 49000 };
-    int32_t gpu_target[] = { 1, 2, 3 };
-    memcpy(s_dev_gpu.trig, gpu_trig, sizeof(gpu_trig));
-    memcpy(s_dev_gpu.clr, gpu_clr, sizeof(gpu_clr));
-    memcpy(s_dev_gpu.target, gpu_target, sizeof(gpu_target));
-    finalize_device_thresholds(&s_dev_gpu, s_state.gpu_max_state);
+    const int32_t gpu_trig[]   = { 45000, 48000, 51000 };
+    const int32_t gpu_clr[]    = { 43000, 46000, 49000 };
+    const int32_t gpu_target[] = { 1, 2, 3 };
+    append_rule_to_slot(&s_slot_gpu, "gpu", SENSOR_SRC_VIRTUAL, 3, gpu_trig, gpu_clr, gpu_target,
+                        3000, 2000, 0, get_effective_gpu_max_state(), false);
 }
 
 static void init_beast_unlocked_profile(void) {
-    reset_all_devices();
+    reset_all_slots();
 
-    s_dev_c3.num_tiers = 2;
-    s_dev_c3.dwell_up_req_ms   = 3000;
-    s_dev_c3.dwell_down_req_ms = 2000;
-    int32_t c3_trig[]   = { 52000, 55000 };
-    int32_t c3_clr[]    = { 50000, 53000 };
-    int32_t c3_target[] = { 2976000, 2496000 };
-    memcpy(s_dev_c3.trig, c3_trig, sizeof(c3_trig));
-    memcpy(s_dev_c3.clr, c3_clr, sizeof(c3_clr));
-    memcpy(s_dev_c3.target, c3_target, sizeof(c3_target));
-    finalize_device_thresholds(&s_dev_c3, s_full_cpu_khz[3]);
+    const int32_t trig[]      = { 52000, 55000 };
+    const int32_t clr[]       = { 50000, 53000 };
+    const int32_t c3_target[] = { 2976000, 2496000 };
+    const int32_t c2_target[] = { 2841600, 2323200 };
+    const int32_t gpu_target[]= { 1, 2 };
 
-    s_dev_c2.num_tiers = 2;
-    s_dev_c2.dwell_up_req_ms   = 3000;
-    s_dev_c2.dwell_down_req_ms = 2000;
-    int32_t c2_trig[]   = { 52000, 55000 };
-    int32_t c2_clr[]    = { 50000, 53000 };
-    int32_t c2_target[] = { 2841600, 2323200 };
-    memcpy(s_dev_c2.trig, c2_trig, sizeof(c2_trig));
-    memcpy(s_dev_c2.clr, c2_clr, sizeof(c2_clr));
-    memcpy(s_dev_c2.target, c2_target, sizeof(c2_target));
-    finalize_device_thresholds(&s_dev_c2, s_full_cpu_khz[2]);
-
-    s_dev_c1 = s_dev_c2;
-    strncpy(s_dev_c1.device_name, "cpu2", sizeof(s_dev_c1.device_name) - 1);
-    finalize_device_thresholds(&s_dev_c1, s_full_cpu_khz[1]);
-
-    s_dev_c0.num_tiers = 0;
-
-    s_dev_gpu.num_tiers = 2;
-    s_dev_gpu.dwell_up_req_ms   = 3000;
-    s_dev_gpu.dwell_down_req_ms = 2000;
-    int32_t gpu_trig[]   = { 52000, 55000 };
-    int32_t gpu_clr[]    = { 50000, 53000 };
-    int32_t gpu_target[] = { 1, 2 };
-    memcpy(s_dev_gpu.trig, gpu_trig, sizeof(gpu_trig));
-    memcpy(s_dev_gpu.clr, gpu_clr, sizeof(gpu_clr));
-    memcpy(s_dev_gpu.target, gpu_target, sizeof(gpu_target));
-    finalize_device_thresholds(&s_dev_gpu, s_state.gpu_max_state);
+    append_rule_to_slot(&s_slot_c3, "cpu7", SENSOR_SRC_VIRTUAL, 2, trig, clr, c3_target,
+                        3000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[3], false);
+    append_rule_to_slot(&s_slot_c2, "cpu5", SENSOR_SRC_VIRTUAL, 2, trig, clr, c2_target,
+                        3000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[2], false);
+    append_rule_to_slot(&s_slot_c1, "cpu2", SENSOR_SRC_VIRTUAL, 2, trig, clr, c2_target,
+                        3000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[1], false);
+    append_rule_to_slot(&s_slot_gpu, "gpu", SENSOR_SRC_VIRTUAL, 2, trig, clr, gpu_target,
+                        3000, 2000, 0, get_effective_gpu_max_state(), false);
 }
 
 static void init_stock_replica_profile(void) {
-    reset_all_devices();
+    reset_all_slots();
 
-    s_dev_c3.num_tiers = 11;
-    s_dev_c3.dwell_up_req_ms   = 2000;
-    s_dev_c3.dwell_down_req_ms = 2000;
-    int32_t c3_trig[]   = { 25000, 32000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000, 48000 };
-    int32_t c3_clr[]    = { 23000, 30000, 35000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000 };
-    int32_t c3_target[] = { 2745600, 2246400, 2035200, 1824000, 1593600, 1363200, 1248000, 1132800, 1017600, 902400, 787200 };
-    memcpy(s_dev_c3.trig, c3_trig, sizeof(c3_trig));
-    memcpy(s_dev_c3.clr, c3_clr, sizeof(c3_clr));
-    memcpy(s_dev_c3.target, c3_target, sizeof(c3_target));
-    finalize_device_thresholds(&s_dev_c3, s_full_cpu_khz[3]);
+    const int32_t c3_trig[]   = { 25000, 32000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000, 48000 };
+    const int32_t c3_clr[]    = { 23000, 30000, 35000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000 };
+    const int32_t c3_target[] = { 2745600, 2246400, 2035200, 1824000, 1593600, 1363200, 1248000, 1132800, 1017600, 902400, 787200 };
+    append_rule_to_slot(&s_slot_c3, "cpu7", SENSOR_SRC_VIRTUAL, 11, c3_trig, c3_clr, c3_target,
+                        2000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[3], false);
 
-    s_dev_c2.num_tiers = 13;
-    s_dev_c2.dwell_up_req_ms   = 2000;
-    s_dev_c2.dwell_down_req_ms = 2000;
-    int32_t c2_trig[]   = { 25000, 32000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000, 48000, 49000, 50000 };
-    int32_t c2_clr[]    = { 23000, 30000, 35000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000, 48000, 49000 };
-    int32_t c2_target[] = { 2707200, 2323200, 2035200, 1824000, 1497600, 1497600, 1497600, 1401600, 1401600, 1286400, 844800, 729600, 499200 };
-    memcpy(s_dev_c2.trig, c2_trig, sizeof(c2_trig));
-    memcpy(s_dev_c2.clr, c2_clr, sizeof(c2_clr));
-    memcpy(s_dev_c2.target, c2_target, sizeof(c2_target));
-    finalize_device_thresholds(&s_dev_c2, s_full_cpu_khz[2]);
+    const int32_t c2_trig[]   = { 25000, 32000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000, 48000, 49000, 50000 };
+    const int32_t c2_clr[]    = { 23000, 30000, 35000, 37000, 39000, 41000, 43000, 44000, 45000, 46000, 47000, 48000, 49000 };
+    const int32_t c2_target[] = { 2707200, 2323200, 2035200, 1824000, 1497600, 1497600, 1497600, 1401600, 1401600, 1286400, 844800, 729600, 499200 };
+    append_rule_to_slot(&s_slot_c2, "cpu5", SENSOR_SRC_VIRTUAL, 13, c2_trig, c2_clr, c2_target,
+                        2000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[2], false);
+    append_rule_to_slot(&s_slot_c1, "cpu2", SENSOR_SRC_VIRTUAL, 13, c2_trig, c2_clr, c2_target,
+                        2000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[1], false);
 
-    s_dev_c1 = s_dev_c2;
-    strncpy(s_dev_c1.device_name, "cpu2", sizeof(s_dev_c1.device_name) - 1);
-    finalize_device_thresholds(&s_dev_c1, s_full_cpu_khz[1]);
+    const int32_t c0_trig[]   = { 40000, 45000, 48000 };
+    const int32_t c0_clr[]    = { 38000, 43000, 46000 };
+    const int32_t c0_target[] = { 1804800, 1459200, 1132800 };
+    append_rule_to_slot(&s_slot_c0, "cpu0", SENSOR_SRC_VIRTUAL, 3, c0_trig, c0_clr, c0_target,
+                        2000, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[0], false);
 
-    s_dev_c0.num_tiers = 3;
-    s_dev_c0.dwell_up_req_ms   = 2000;
-    s_dev_c0.dwell_down_req_ms = 2000;
-    int32_t c0_trig[]   = { 40000, 45000, 48000 };
-    int32_t c0_clr[]    = { 38000, 43000, 46000 };
-    int32_t c0_target[] = { 1804800, 1459200, 1132800 };
-    memcpy(s_dev_c0.trig, c0_trig, sizeof(c0_trig));
-    memcpy(s_dev_c0.clr, c0_clr, sizeof(c0_clr));
-    memcpy(s_dev_c0.target, c0_target, sizeof(c0_target));
-    finalize_device_thresholds(&s_dev_c0, s_full_cpu_khz[0]);
+    const int32_t gpu_trig[]   = { 15000, 40000, 45000 };
+    const int32_t gpu_clr[]    = { 13000, 38000, 43000 };
+    const int32_t gpu_target[] = { 4, 5, 8 };
+    append_rule_to_slot(&s_slot_gpu, "gpu", SENSOR_SRC_VIRTUAL, 3, gpu_trig, gpu_clr, gpu_target,
+                        2000, 2000, 0, get_effective_gpu_max_state(), false);
 
-    s_dev_gpu.num_tiers = 3;
-    s_dev_gpu.dwell_up_req_ms   = 2000;
-    s_dev_gpu.dwell_down_req_ms = 2000;
-    int32_t gpu_trig[]   = { 15000, 40000, 45000 };
-    int32_t gpu_clr[]    = { 13000, 38000, 43000 };
-    int32_t gpu_target[] = { 4, 5, 8 };
-    memcpy(s_dev_gpu.trig, gpu_trig, sizeof(gpu_trig));
-    memcpy(s_dev_gpu.clr, gpu_clr, sizeof(gpu_clr));
-    memcpy(s_dev_gpu.target, gpu_target, sizeof(gpu_target));
-    finalize_device_thresholds(&s_dev_gpu, s_state.gpu_max_state);
-
-    s_dev_brightness.num_tiers = 1;
-    s_dev_brightness.dwell_up_req_ms   = 2000;
-    s_dev_brightness.dwell_down_req_ms = 2000;
-    s_dev_brightness.trig[0]   = 51000;
-    s_dev_brightness.clr[0]    = 49000;
-    s_dev_brightness.target[0] = 160;
-    finalize_device_thresholds(&s_dev_brightness, 4095);
+    const int32_t br_trig[]   = { 51000 };
+    const int32_t br_clr[]    = { 49000 };
+    const int32_t br_target[] = { 160 };
+    append_rule_to_slot(&s_slot_brightness, "brightness", SENSOR_SRC_VIRTUAL, 1, br_trig, br_clr, br_target,
+                        2000, 2000, 1, 4095, false);
 }
 
 static astra_profile_t s_current_loaded_profile = (astra_profile_t)-1;
@@ -616,11 +623,23 @@ void arbiter_clear_custom_policy(void) {
     }
 }
 
+static bool slot_has_active_tier(const arbiter_device_slot_t *slot) {
+    for (int i = 0; i < slot->count; i++) {
+        if (slot->rules[i].current_tier > 0) return true;
+    }
+    return false;
+}
+
 bool arbiter_has_active_limits(void) {
     if (s_applied_cpu_khz[0] < 0 || s_applied_gpu_level < 0) return true;
-    if (s_dev_c0.current_tier > 0 || s_dev_c1.current_tier > 0 ||
-        s_dev_c2.current_tier > 0 || s_dev_c3.current_tier > 0 ||
-        s_dev_gpu.current_tier > 0 || s_dev_brightness.current_tier > 0) {
+    if (s_state.junction_guard_active) return true;
+    if (s_brightness_modified) {
+        int32_t restore_br = s_initial_bright_captured ? s_initial_brightness : 0;
+        if (s_applied_brightness != restore_br) return true;
+    }
+    if (slot_has_active_tier(&s_slot_c0) || slot_has_active_tier(&s_slot_c1) ||
+        slot_has_active_tier(&s_slot_c2) || slot_has_active_tier(&s_slot_c3) ||
+        slot_has_active_tier(&s_slot_gpu) || slot_has_active_tier(&s_slot_brightness)) {
         return true;
     }
     return false;
@@ -663,104 +682,109 @@ int arbiter_load_parsed_policy(const thermal_policy_t *policy) {
         return -EINVAL;
     }
 
-    int bound_devices = 0;
+    arbiter_device_slot_t next_c0, next_c1, next_c2, next_c3, next_gpu, next_br;
+    memset(&next_c0, 0, sizeof(next_c0));
+    memset(&next_c1, 0, sizeof(next_c1));
+    memset(&next_c2, 0, sizeof(next_c2));
+    memset(&next_c3, 0, sizeof(next_c3));
+    memset(&next_gpu, 0, sizeof(next_gpu));
+    memset(&next_br, 0, sizeof(next_br));
 
-    for (int i = 0; i < policy->num_ss_rules; i++) {
-        const char *d = policy->ss_rules[i].device;
-        if (strcmp(d, "cpu7") == 0 || strcmp(d, "cluster3") == 0 ||
-            strcmp(d, "cpu5") == 0 || strcmp(d, "cluster2") == 0 ||
-            strcmp(d, "cpu2") == 0 || strcmp(d, "cluster1") == 0 ||
-            strcmp(d, "cpu0") == 0 || strcmp(d, "cluster0") == 0 ||
-            strcmp(d, "gpu") == 0) {
-            bound_devices++;
-        }
-    }
-    for (int i = 0; i < policy->num_mon_rules; i++) {
-        const char *d = policy->mon_rules[i].device;
-        if (strcmp(d, "gpu") == 0 || strcmp(d, "thermal_max_brightness") == 0) {
-            bound_devices++;
-        }
-    }
-
-    if (bound_devices == 0 && policy->num_sic_rules == 0) {
-        ASTRA_LOG_WARN("[ARBITER] Rejected policy [%s]: 0 supported target devices matched (preserving built-in profile)",
-                       policy->profile_name);
-        return -EINVAL;
-    }
-
-    reset_all_devices();
+    int bound_rules = 0;
 
     for (int i = 0; i < policy->num_ss_rules; i++) {
         const parsed_ss_rule_t *r = &policy->ss_rules[i];
-        arbiter_stepwise_device_t *target_dev = NULL;
-        int32_t max_cap = 0;
+        if (r->is_composite) continue;
+
+        arbiter_sensor_src_t ssrc = map_sensor_name_to_src(r->sensor);
+        uint32_t up_ms = (r->polling_ms > 0) ? (uint32_t)(r->polling_ms * 2) : 3000;
 
         if (strcmp(r->device, "cpu7") == 0 || strcmp(r->device, "cluster3") == 0) {
-            target_dev = &s_dev_c3;
-            max_cap    = s_full_cpu_khz[3];
+            if (append_rule_to_slot(&next_c3, "cpu7", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[3], false)) {
+                bound_rules++;
+            }
         } else if (strcmp(r->device, "cpu5") == 0 || strcmp(r->device, "cluster2") == 0) {
-            target_dev = &s_dev_c2;
-            max_cap    = s_full_cpu_khz[2];
+            if (append_rule_to_slot(&next_c2, "cpu5", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[2], false)) {
+                bound_rules++;
+            }
         } else if (strcmp(r->device, "cpu2") == 0 || strcmp(r->device, "cluster1") == 0) {
-            target_dev = &s_dev_c1;
-            max_cap    = s_full_cpu_khz[1];
+            if (append_rule_to_slot(&next_c1, "cpu2", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[1], false)) {
+                bound_rules++;
+            }
         } else if (strcmp(r->device, "cpu0") == 0 || strcmp(r->device, "cluster0") == 0) {
-            target_dev = &s_dev_c0;
-            max_cap    = s_full_cpu_khz[0];
+            if (append_rule_to_slot(&next_c0, "cpu0", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, MIN_VALID_CPU_FREQ_KHZ, s_full_cpu_khz[0], false)) {
+                bound_rules++;
+            }
         } else if (strcmp(r->device, "gpu") == 0) {
-            target_dev = &s_dev_gpu;
-            max_cap    = s_state.gpu_max_state;
-        }
 
-        if (target_dev) {
-            target_dev->num_tiers         = r->num_tiers;
-            target_dev->current_tier      = 0;
-            target_dev->hot_dwell_ms      = 0;
-            target_dev->cool_dwell_ms     = 0;
-            target_dev->dwell_up_req_ms   = (r->polling_ms > 0) ? (uint32_t)(r->polling_ms * 2) : 3000;
-            target_dev->dwell_down_req_ms = 2000;
-            memcpy(target_dev->trig, r->trig, sizeof(target_dev->trig));
-            memcpy(target_dev->clr, r->clr, sizeof(target_dev->clr));
-            memcpy(target_dev->target, r->target, sizeof(target_dev->target));
-            finalize_device_thresholds(target_dev, max_cap);
+            if (append_rule_to_slot(&next_gpu, "gpu", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, 0, get_effective_gpu_max_state(), true)) {
+                bound_rules++;
+            }
         }
     }
 
     for (int i = 0; i < policy->num_mon_rules; i++) {
         const parsed_monitor_rule_t *r = &policy->mon_rules[i];
-        if (r->reverse != 0) continue;
+        if (r->reverse != 0 || r->is_composite) continue;
 
-        arbiter_stepwise_device_t *target_dev = NULL;
-        int32_t max_cap = 0;
+        arbiter_sensor_src_t ssrc = map_sensor_name_to_src(r->sensor);
+        uint32_t up_ms = (r->polling_ms > 0) ? (uint32_t)r->polling_ms : 2000;
 
         if (strcmp(r->device, "gpu") == 0) {
-            target_dev = &s_dev_gpu;
-            max_cap    = s_state.gpu_max_state;
+            if (append_rule_to_slot(&next_gpu, "gpu", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, 0, get_effective_gpu_max_state(), true)) {
+                bound_rules++;
+            }
         } else if (strcmp(r->device, "thermal_max_brightness") == 0) {
-            target_dev = &s_dev_brightness;
-            max_cap    = 4095;
-        }
-
-        if (target_dev) {
-            target_dev->num_tiers         = r->num_tiers;
-            target_dev->current_tier      = 0;
-            target_dev->hot_dwell_ms      = 0;
-            target_dev->cool_dwell_ms     = 0;
-            target_dev->dwell_up_req_ms   = (r->polling_ms > 0) ? (uint32_t)r->polling_ms : 2000;
-            target_dev->dwell_down_req_ms = 2000;
-            memcpy(target_dev->trig, r->trig, sizeof(target_dev->trig));
-            memcpy(target_dev->clr, r->clr, sizeof(target_dev->clr));
-            memcpy(target_dev->target, r->target, sizeof(target_dev->target));
-            finalize_device_thresholds(target_dev, max_cap);
+            if (append_rule_to_slot(&next_br, "brightness", ssrc, r->num_tiers, r->trig, r->clr, r->target,
+                                    up_ms, 2000, 1, 4095, false)) {
+                bound_rules++;
+            }
         }
     }
+
+    const parsed_sic_rule_t *matched_sic = NULL;
+    for (int i = 0; i < policy->num_sic_rules; i++) {
+        const parsed_sic_rule_t *sr = &policy->sic_rules[i];
+        if (strcmp(sr->device, "thermal_fcc_override") == 0 ||
+            strcmp(sr->device, "battery") == 0) {
+            matched_sic = sr;
+            break;
+        }
+    }
+
+    if (bound_rules == 0 && matched_sic == NULL) {
+        ASTRA_LOG_WARN("[ARBITER] Rejected policy [%s]: 0 supported executable rules matched (preserving current policy)",
+                       policy->profile_name);
+        return -EINVAL;
+    }
+
+    s_slot_c0         = next_c0;
+    s_slot_c1         = next_c1;
+    s_slot_c2         = next_c2;
+    s_slot_c3         = next_c3;
+    s_slot_gpu        = next_gpu;
+    s_slot_brightness = next_br;
 
     if (policy->has_virtual_sensor) {
-        virtual_synth_load_config(&policy->v_sensor);
+        if (virtual_synth_load_config(&policy->v_sensor) != 0) {
+            virtual_synth_reset_default();
+        }
+    } else {
+        virtual_synth_reset_default();
     }
 
-    if (policy->num_sic_rules > 0) {
-        safety_guard_load_sic_policy(&policy->sic_rules[0]);
+    if (matched_sic != NULL) {
+        if (safety_guard_load_sic_policy(matched_sic) != 0) {
+            safety_guard_clear_sic_policy();
+        }
+    } else {
+        safety_guard_clear_sic_policy();
     }
 
     memcpy(&s_parsed_policy, policy, sizeof(s_parsed_policy));
@@ -769,40 +793,112 @@ int arbiter_load_parsed_policy(const thermal_policy_t *policy) {
     strncpy(s_state.active_profile_name, policy->profile_name, sizeof(s_state.active_profile_name) - 1);
     s_state.active_profile_name[sizeof(s_state.active_profile_name) - 1] = '\0';
 
-    ASTRA_LOG_INFO("[ARBITER] Activated Custom Policy [%s] (bound_devices=%d, sic=%d, virtual=%d)",
-                   s_state.active_profile_name, bound_devices,
-                   policy->num_sic_rules, policy->has_virtual_sensor ? 1 : 0);
+    ASTRA_LOG_INFO("[ARBITER] Activated Custom Policy [%s] (bound_rules=%d, sic=%d, virtual=%d)",
+                   s_state.active_profile_name, bound_rules,
+                   matched_sic ? 1 : 0, policy->has_virtual_sensor ? 1 : 0);
     return 0;
 }
 
-int arbiter_voting_dispatch(astra_profile_t profile, int32_t virtual_temp) {
+static int32_t evaluate_cpu_slot(arbiter_device_slot_t *slot,
+                                 const sensor_snapshot_t *snap,
+                                 int32_t virtual_temp,
+                                 uint32_t dt_ms,
+                                 int32_t full_khz) {
+    int32_t best_lim = full_khz;
+    for (int i = 0; i < slot->count; i++) {
+        int32_t t = resolve_rule_temperature(slot->rules[i].sensor_src, snap, virtual_temp);
+        int32_t lim = evaluate_stepwise(&slot->rules[i], t, dt_ms, full_khz);
+        if (lim < best_lim) best_lim = lim;
+    }
+    return best_lim;
+}
+
+static int32_t evaluate_gpu_slot(arbiter_device_slot_t *slot,
+                                 const sensor_snapshot_t *snap,
+                                 int32_t virtual_temp,
+                                 uint32_t dt_ms) {
+    int32_t max_lvl = 0;
+    for (int i = 0; i < slot->count; i++) {
+        int32_t t = resolve_rule_temperature(slot->rules[i].sensor_src, snap, virtual_temp);
+        int32_t lvl = evaluate_stepwise(&slot->rules[i], t, dt_ms, 0);
+        if (lvl > max_lvl) max_lvl = lvl;
+    }
+    if (max_lvl < 0) max_lvl = 0;
+    if (s_state.gpu_max_state > 0 && max_lvl > s_state.gpu_max_state) {
+        max_lvl = s_state.gpu_max_state;
+    }
+    return max_lvl;
+}
+
+static int32_t evaluate_brightness_slot(arbiter_device_slot_t *slot,
+                                        const sensor_snapshot_t *snap,
+                                        int32_t virtual_temp,
+                                        uint32_t dt_ms) {
+    int32_t restore_val = s_initial_bright_captured ? s_initial_brightness : 0;
+    if (slot->count == 0) {
+        return restore_val;
+    }
+
+    bool any_active = false;
+    int32_t min_limit = INT32_MAX;
+    for (int i = 0; i < slot->count; i++) {
+        int32_t t = resolve_rule_temperature(slot->rules[i].sensor_src, snap, virtual_temp);
+        int32_t v = evaluate_stepwise(&slot->rules[i], t, dt_ms, -1);
+        if (v > 0 && v < min_limit) {
+            min_limit  = v;
+            any_active = true;
+        }
+    }
+    return any_active ? min_limit : restore_val;
+}
+
+int arbiter_voting_dispatch(astra_profile_t profile, const sensor_snapshot_t *snap, int32_t virtual_temp) {
     if (!s_has_parsed_policy) {
         switch_profile_gradient_table(profile);
     }
 
     uint64_t now_ms = get_monotonic_ms();
-    uint32_t dt_ms  = 1000;
+    uint32_t max_dt = (g_astra_ctx.poll_interval_ms + 2000u > 5000u)
+                      ? (g_astra_ctx.poll_interval_ms + 2000u) : 5000u;
+    uint32_t dt_ms  = (g_astra_ctx.poll_interval_ms > 0) ? g_astra_ctx.poll_interval_ms : 1000u;
     if (s_last_dispatch_ms > 0 && now_ms > s_last_dispatch_ms) {
         uint64_t diff = now_ms - s_last_dispatch_ms;
-        if (diff < 50) diff = 50;
-        if (diff > 5000) diff = 5000;
+        if (diff < 50ULL) diff = 50ULL;
+        if (diff > (uint64_t)max_dt) diff = (uint64_t)max_dt;
         dt_ms = (uint32_t)diff;
     }
     s_last_dispatch_ms = now_ms;
 
     int32_t desired_c[4];
-    desired_c[0] = evaluate_stepwise(&s_dev_c0, virtual_temp, dt_ms, s_full_cpu_khz[0]);
-    desired_c[1] = evaluate_stepwise(&s_dev_c1, virtual_temp, dt_ms, s_full_cpu_khz[1]);
-    desired_c[2] = evaluate_stepwise(&s_dev_c2, virtual_temp, dt_ms, s_full_cpu_khz[2]);
-    desired_c[3] = evaluate_stepwise(&s_dev_c3, virtual_temp, dt_ms, s_full_cpu_khz[3]);
+    desired_c[0] = evaluate_cpu_slot(&s_slot_c0, snap, virtual_temp, dt_ms, s_full_cpu_khz[0]);
+    desired_c[1] = evaluate_cpu_slot(&s_slot_c1, snap, virtual_temp, dt_ms, s_full_cpu_khz[1]);
+    desired_c[2] = evaluate_cpu_slot(&s_slot_c2, snap, virtual_temp, dt_ms, s_full_cpu_khz[2]);
+    desired_c[3] = evaluate_cpu_slot(&s_slot_c3, snap, virtual_temp, dt_ms, s_full_cpu_khz[3]);
 
-    int32_t desired_gpu = evaluate_stepwise(&s_dev_gpu, virtual_temp, dt_ms, 0);
-    if (desired_gpu < 0) desired_gpu = 0;
-    if (s_state.gpu_max_state > 0 && desired_gpu > s_state.gpu_max_state) {
-        desired_gpu = s_state.gpu_max_state;
+    int32_t desired_gpu    = evaluate_gpu_slot(&s_slot_gpu, snap, virtual_temp, dt_ms);
+    int32_t desired_bright = evaluate_brightness_slot(&s_slot_brightness, snap, virtual_temp, dt_ms);
+
+    if (snap && (snap->valid_mask & SENSOR_VALID_CPU_CORE)) {
+        if (snap->temp_cpu_core_max >= CORE_JUNCTION_TRIP_MC) {
+            if (!s_state.junction_guard_active) {
+                s_state.junction_guard_active = true;
+                ASTRA_LOG_WARN("[ARBITER-JUNCTION] Real CPU Core Junction reached %.1f°C (>=98°C)! Engaging silicon protection clamp.",
+                               snap->temp_cpu_core_max / 1000.0f);
+            }
+        } else if (snap->temp_cpu_core_max <= CORE_JUNCTION_CLR_MC) {
+            if (s_state.junction_guard_active) {
+                s_state.junction_guard_active = false;
+                ASTRA_LOG_INFO("[ARBITER-JUNCTION] CPU Core Junction cooled to %.1f°C. Silicon protection released.",
+                               snap->temp_cpu_core_max / 1000.0f);
+            }
+        }
     }
 
-    int32_t desired_bright = evaluate_stepwise(&s_dev_brightness, virtual_temp, dt_ms, 0);
+    if (s_state.junction_guard_active) {
+        if (desired_c[3] > 2035200) desired_c[3] = 2035200;
+        if (desired_c[2] > 2112000) desired_c[2] = 2112000;
+        if (desired_c[1] > 2112000) desired_c[1] = 2112000;
+    }
 
     const char *c_names[4] = { "cpu0", "cpu2", "cpu5", "cpu7" };
     bool any_cpu_updated = false;
@@ -840,7 +936,7 @@ int arbiter_voting_dispatch(astra_profile_t profile, int32_t virtual_temp) {
         }
     }
 
-    if (s_dev_brightness.num_tiers > 0 && desired_bright != s_applied_brightness) {
+    if ((s_slot_brightness.count > 0 || s_brightness_modified) && desired_bright != s_applied_brightness) {
         if (apply_brightness_limit(desired_bright) == 0) {
             s_applied_brightness         = desired_bright;
             s_state.brightness_max_limit = desired_bright;
@@ -858,7 +954,6 @@ const arbiter_state_t* arbiter_get_state(void) {
 }
 
 void arbiter_voting_restore(void) {
-
     if (s_cpu_limits_modified) {
         apply_cpu_cluster_limit("cpu0", s_full_cpu_khz[0]);
         apply_cpu_cluster_limit("cpu2", s_full_cpu_khz[1]);
@@ -879,6 +974,7 @@ void arbiter_voting_restore(void) {
         int32_t restore_br = s_initial_bright_captured ? s_initial_brightness : 0;
         apply_brightness_limit(restore_br);
         s_brightness_modified = false;
+        ASTRA_LOG_INFO("[ARBITER-RESTORE] Restored thermal_max_brightness to %d.", restore_br);
     }
 
     if (s_cpu_online_modified_mask != 0) {
@@ -886,17 +982,25 @@ void arbiter_voting_restore(void) {
         for (int i = 1; i < 8; i++) {
             if (s_cpu_online_modified_mask & (1u << i)) {
                 snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", i);
-                int fd = open(path, O_WRONLY);
+                int fd = (s_fd_cpu_online[i] >= 0) ? s_fd_cpu_online[i] : open(path, O_WRONLY);
                 if (fd >= 0) {
                     const char *v = (s_initial_cpu_online[i] != 0) ? "1\n" : "0\n";
-                    (void)write(fd, v, 2);
-                    close(fd);
+                    if (lseek(fd, 0, SEEK_SET) >= 0 || errno == ESPIPE || errno == EINVAL) {
+                        (void)write(fd, v, 2);
+                    }
+                    if (fd != s_fd_cpu_online[i]) close(fd);
                 }
             }
         }
         s_cpu_online_modified_mask = 0;
     }
 
+    for (int i = 1; i < 8; i++) {
+        if (s_fd_cpu_online[i] >= 0) {
+            close(s_fd_cpu_online[i]);
+            s_fd_cpu_online[i] = -1;
+        }
+    }
     if (s_fd_cpu_limits >= 0) { close(s_fd_cpu_limits); s_fd_cpu_limits = -1; }
     if (s_fd_gpu_cdev >= 0)   { close(s_fd_gpu_cdev);   s_fd_gpu_cdev   = -1; }
     if (s_fd_brightness >= 0) { close(s_fd_brightness); s_fd_brightness = -1; }

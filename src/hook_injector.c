@@ -11,10 +11,12 @@
 #define PATH_LKM_NODE "/proc/k70perf"
 
 static bool s_lkm_available = false;
+static uint32_t s_probe_skip_counter = 0;
 static astra_profile_t s_last_synced_profile = (astra_profile_t)-1;
 
 int hook_injector_init(void) {
     s_last_synced_profile = (astra_profile_t)-1;
+    s_probe_skip_counter  = 0;
 
     if (access(PATH_LKM_NODE, F_OK) == 0) {
         s_lkm_available = true;
@@ -29,19 +31,31 @@ int hook_injector_init(void) {
 
 int hook_sync_to_kernel_lkm(astra_profile_t profile) {
 
-    if (access(PATH_LKM_NODE, F_OK) != 0) {
-        s_lkm_available = false;
+    if (!s_lkm_available) {
+        if (++s_probe_skip_counter < 30u) {
+            return 0;
+        }
+        s_probe_skip_counter = 0;
+        if (access(PATH_LKM_NODE, F_OK) != 0) {
+            return 0;
+        }
+        s_lkm_available = true;
         s_last_synced_profile = (astra_profile_t)-1;
-        return 0;
     }
-    s_lkm_available = true;
 
     if (profile == s_last_synced_profile) return 0;
 
     int fd = open(PATH_LKM_NODE, O_WRONLY);
-    if (fd < 0) return -errno;
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            s_lkm_available = false;
+            s_last_synced_profile = (astra_profile_t)-1;
+            return 0;
+        }
+        return -errno;
+    }
 
-    const char *prof_str = "balance";
+    const char *prof_str;
     switch (profile) {
         case PROFILE_BEAST_UNLOCKED: prof_str = "beast"; break;
         case PROFILE_ESPORTS:        prof_str = "performance"; break;
@@ -66,4 +80,6 @@ int hook_sync_to_kernel_lkm(astra_profile_t profile) {
 
 void hook_injector_cleanup(void) {
     s_last_synced_profile = (astra_profile_t)-1;
+    s_lkm_available       = false;
+    s_probe_skip_counter  = 0;
 }

@@ -57,6 +57,14 @@ static const uint8_t Rcon[11] = {
     0x8d, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36
 };
 
+static void aes_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
 static void KeyExpansion(uint8_t *RoundKey, const uint8_t *Key) {
     uint32_t i, j, k;
     uint8_t tempa[4];
@@ -97,6 +105,7 @@ static void KeyExpansion(uint8_t *RoundKey, const uint8_t *Key) {
         RoundKey[j + 2] = RoundKey[k + 2] ^ tempa[2];
         RoundKey[j + 3] = RoundKey[k + 3] ^ tempa[3];
     }
+    aes_secure_zero(tempa, sizeof(tempa));
 }
 
 static void AddRoundKey(uint8_t round, uint8_t (*state)[4], const uint8_t *RoundKey) {
@@ -208,11 +217,13 @@ int aes128_ecb_decrypt_block(const uint8_t in_block[16],
             out_block[r + c * 4] = state[r][c];
         }
     }
+    aes_secure_zero(state, sizeof(state));
+    aes_secure_zero(RoundKey, sizeof(RoundKey));
     return 0;
 }
 
 static bool is_printable_16byte_cstr(const uint8_t *data, size_t file_len, size_t offset) {
-    if (offset + 17 > file_len) return false;
+    if (file_len < 17 || offset > file_len - 17) return false;
     if (data[offset + 16] != 0) return false;
     for (size_t k = 0; k < 16; k++) {
         uint8_t c = data[offset + k];
@@ -232,22 +243,26 @@ static bool test_candidate_key_iv_on_ct(const uint8_t *sample_ct, size_t ct_len,
     for (int i = 0; i < 16; i++) pt[i] ^= prev_iv[i];
 
     uint8_t pad = pt[15];
-    if (pad == 0 || pad > 16) return false;
-    for (uint8_t i = 0; i < pad; i++) {
-        if (pt[15 - i] != pad) return false;
+    bool ok = (pad >= 1 && pad <= 16);
+    for (uint8_t i = 0; ok && i < pad; i++) {
+        if (pt[15 - i] != pad) ok = false;
     }
+    aes_secure_zero(pt, sizeof(pt));
+    if (!ok) return false;
 
-    if (ct_len >= 16) {
-        uint8_t first_pt[16];
-        if (aes128_ecb_decrypt_block(sample_ct, cand_key, first_pt) != 0) return false;
-        for (int i = 0; i < 16; i++) first_pt[i] ^= cand_iv[i];
-        size_t check_n = (ct_len == 16) ? (size_t)(16 - pad) : 16;
-        for (size_t i = 0; i < check_n; i++) {
-            uint8_t c = first_pt[i];
-            if (c < 0x09 || (c > 0x0D && c < 0x20) || c == 0x7F) return false;
+    uint8_t first_pt[16];
+    if (aes128_ecb_decrypt_block(sample_ct, cand_key, first_pt) != 0) return false;
+    for (int i = 0; i < 16; i++) first_pt[i] ^= cand_iv[i];
+    size_t check_n = (ct_len == 16) ? (size_t)(16 - pad) : 16;
+    for (size_t i = 0; i < check_n; i++) {
+        uint8_t c = first_pt[i];
+        if (c < 0x09 || (c > 0x0D && c < 0x20) || c == 0x7F) {
+            ok = false;
+            break;
         }
     }
-    return true;
+    aes_secure_zero(first_pt, sizeof(first_pt));
+    return ok;
 }
 
 typedef struct {
@@ -268,24 +283,33 @@ typedef struct {
 } elf64_rela_t;
 
 static bool vaddr_to_file_offset(const uint8_t *elf, size_t elf_len, uint64_t vaddr, size_t *out_off) {
-    if (elf_len < 64) return false;
-    uint64_t e_phoff     = *(const uint64_t *)(elf + 32);
-    uint16_t e_phentsize = *(const uint16_t *)(elf + 54);
-    uint16_t e_phnum     = *(const uint16_t *)(elf + 56);
+    if (!elf || !out_off || elf_len < 64) return false;
 
-    if (e_phentsize < sizeof(elf64_phdr_t) || e_phoff + (uint64_t)e_phentsize * e_phnum > elf_len) {
+    uint64_t e_phoff = 0;
+    uint16_t e_phentsize = 0;
+    uint16_t e_phnum = 0;
+    memcpy(&e_phoff, elf + 32, sizeof(e_phoff));
+    memcpy(&e_phentsize, elf + 54, sizeof(e_phentsize));
+    memcpy(&e_phnum, elf + 56, sizeof(e_phnum));
+
+    if (e_phentsize < sizeof(elf64_phdr_t) || e_phoff > (uint64_t)elf_len) {
+        return false;
+    }
+    uint64_t ph_table_bytes = (uint64_t)e_phentsize * (uint64_t)e_phnum;
+    if (ph_table_bytes > (uint64_t)elf_len - e_phoff) {
         return false;
     }
 
     for (uint16_t i = 0; i < e_phnum; i++) {
-        const elf64_phdr_t *ph = (const elf64_phdr_t *)(elf + e_phoff + (size_t)i * e_phentsize);
-        if (ph->p_type == 1) {
-            if (vaddr >= ph->p_vaddr && vaddr < ph->p_vaddr + ph->p_filesz) {
-                uint64_t foff = ph->p_offset + (vaddr - ph->p_vaddr);
-                if (foff < elf_len) {
-                    *out_off = (size_t)foff;
-                    return true;
-                }
+        elf64_phdr_t ph;
+        size_t entry_off = (size_t)e_phoff + (size_t)i * (size_t)e_phentsize;
+        memcpy(&ph, elf + entry_off, sizeof(ph));
+        if (ph.p_type == 1 && vaddr >= ph.p_vaddr) {
+            uint64_t delta = vaddr - ph.p_vaddr;
+            if (delta < ph.p_filesz && ph.p_offset <= (uint64_t)elf_len &&
+                delta < (uint64_t)elf_len - ph.p_offset) {
+                *out_off = (size_t)(ph.p_offset + delta);
+                return true;
             }
         }
     }
@@ -298,6 +322,8 @@ int aes128_extract_and_verify_vendor_keys(const uint8_t *sample_ct, size_t ct_le
     static uint8_t cached_iv[16];
     static bool keys_cached = false;
 
+    if (!key || !iv) return -EINVAL;
+
     if (keys_cached && test_candidate_key_iv_on_ct(sample_ct, ct_len, cached_key, cached_iv)) {
         memcpy(key, cached_key, 16);
         memcpy(iv, cached_iv, 16);
@@ -306,19 +332,18 @@ int aes128_extract_and_verify_vendor_keys(const uint8_t *sample_ct, size_t ct_le
 
     const char *paths[] = {
         "/vendor/bin/mi_thermald",
-        "/system/vendor/bin/mi_thermald",
-        "/data/local/tmp/mi_thermald"
+        "/system/vendor/bin/mi_thermald"
     };
 
     int fd = -1;
     for (size_t p = 0; p < sizeof(paths) / sizeof(paths[0]); p++) {
-        fd = open(paths[p], O_RDONLY);
+        fd = open(paths[p], O_RDONLY | O_NOFOLLOW);
         if (fd >= 0) break;
     }
     if (fd < 0) return -ENOENT;
 
     struct stat st;
-    if (fstat(fd, &st) < 0 || st.st_size <= 64 || st.st_size > 8 * 1024 * 1024) {
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 64 || st.st_size > 8 * 1024 * 1024) {
         close(fd);
         return -EINVAL;
     }
@@ -330,27 +355,41 @@ int aes128_extract_and_verify_vendor_keys(const uint8_t *sample_ct, size_t ct_le
         return -ENOMEM;
     }
 
-    ssize_t rd = read(fd, bin, file_len);
+    size_t total = 0;
+    while (total < file_len) {
+        ssize_t n = read(fd, bin + total, file_len - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
     close(fd);
-    if (rd != (ssize_t)file_len) {
+    if (total != file_len) {
+        aes_secure_zero(bin, file_len);
         free(bin);
         return -EIO;
     }
 
     bool found = false;
 
-    if (file_len >= 64 && bin[0] == 0x7F && bin[1] == 'E' && bin[2] == 'L' && bin[3] == 'F' && bin[4] == 2) {
-        for (size_t off = 64; off + sizeof(elf64_rela_t) * 2 <= file_len; off += 8) {
-            const elf64_rela_t *r1 = (const elf64_rela_t *)(bin + off);
-            const elf64_rela_t *r2 = (const elf64_rela_t *)(bin + off + sizeof(elf64_rela_t));
+    if (file_len >= 64 && bin[0] == 0x7F && bin[1] == 'E' && bin[2] == 'L' &&
+        bin[3] == 'F' && bin[4] == 2 && bin[5] == 1) {
+        size_t pair_sz = sizeof(elf64_rela_t) * 2;
+        for (size_t off = 64; file_len >= pair_sz && off <= file_len - pair_sz; off += 8) {
+            elf64_rela_t r1, r2;
+            memcpy(&r1, bin + off, sizeof(r1));
+            memcpy(&r2, bin + off + sizeof(r1), sizeof(r2));
 
-            if ((r1->r_info & 0xFFFFFFFFULL) == 1027ULL &&
-                (r2->r_info & 0xFFFFFFFFULL) == 1027ULL &&
-                r2->r_offset == r1->r_offset + 8 &&
-                r1->r_addend > 0 && r2->r_addend > 0) {
+            if ((r1.r_info & 0xFFFFFFFFULL) == 1027ULL &&
+                (r2.r_info & 0xFFFFFFFFULL) == 1027ULL &&
+                r1.r_offset <= UINT64_MAX - 8ULL &&
+                r2.r_offset == r1.r_offset + 8ULL &&
+                r1.r_addend > 0 && r2.r_addend > 0) {
                 size_t k_off = 0, iv_off = 0;
-                if (vaddr_to_file_offset(bin, file_len, (uint64_t)r1->r_addend, &k_off) &&
-                    vaddr_to_file_offset(bin, file_len, (uint64_t)r2->r_addend, &iv_off)) {
+                if (vaddr_to_file_offset(bin, file_len, (uint64_t)r1.r_addend, &k_off) &&
+                    vaddr_to_file_offset(bin, file_len, (uint64_t)r2.r_addend, &iv_off)) {
                     if (is_printable_16byte_cstr(bin, file_len, k_off) &&
                         is_printable_16byte_cstr(bin, file_len, iv_off)) {
                         if (test_candidate_key_iv_on_ct(sample_ct, ct_len, bin + k_off, bin + iv_off)) {
@@ -397,6 +436,7 @@ int aes128_extract_and_verify_vendor_keys(const uint8_t *sample_ct, size_t ct_le
         }
     }
 
+    aes_secure_zero(bin, file_len);
     free(bin);
 
     if (found) {
@@ -424,11 +464,11 @@ int aes128_cbc_decrypt(const uint8_t *ciphertext, size_t ct_len,
     memcpy(iv_buf, iv, 16);
 
     uint8_t state[4][4];
+    uint8_t ct_copy[16];
+    uint8_t pt_block[16];
 
     for (size_t b = 0; b < ct_len; b += 16) {
-        const uint8_t *cur_ct = ciphertext + b;
-        uint8_t ct_copy[16];
-        memcpy(ct_copy, cur_ct, 16);
+        memcpy(ct_copy, ciphertext + b, 16);
 
         for (int r = 0; r < 4; ++r) {
             for (int c = 0; c < 4; ++c) {
@@ -438,7 +478,6 @@ int aes128_cbc_decrypt(const uint8_t *ciphertext, size_t ct_len,
 
         InvCipher(state, RoundKey);
 
-        uint8_t pt_block[16];
         for (int r = 0; r < 4; ++r) {
             for (int c = 0; c < 4; ++c) {
                 pt_block[r + c * 4] = state[r][c];
@@ -451,14 +490,22 @@ int aes128_cbc_decrypt(const uint8_t *ciphertext, size_t ct_len,
         memcpy(out_buf + b, pt_block, 16);
     }
 
+    aes_secure_zero(pt_block, sizeof(pt_block));
+    aes_secure_zero(ct_copy, sizeof(ct_copy));
+    aes_secure_zero(state, sizeof(state));
+    aes_secure_zero(iv_buf, sizeof(iv_buf));
+    aes_secure_zero(RoundKey, sizeof(RoundKey));
+
     uint8_t pad_len = out_buf[ct_len - 1];
     if (pad_len == 0 || pad_len > AES128_BLOCK_SIZE || pad_len > ct_len) {
+        aes_secure_zero(out_buf, ct_len);
         *out_len = 0;
         return -2;
     }
 
     for (size_t i = 0; i < pad_len; ++i) {
         if (out_buf[ct_len - 1 - i] != pad_len) {
+            aes_secure_zero(out_buf, ct_len);
             *out_len = 0;
             return -2;
         }

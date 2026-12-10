@@ -15,13 +15,14 @@
 #define V2_MAX_GLITCH_RETRIES   3
 
 static virtual_weights_t s_weights;
-static int32_t s_dynamic_board_comp = 0;
-static int32_t s_last_valid_raw = 0;
-static int32_t s_smoothed_temp = 0;
-static uint32_t s_consecutive_glitches = 0;
+static int32_t  s_dynamic_board_comp      = 0;
+static int32_t  s_last_valid_raw          = 0;
+static int64_t  s_smoothed_q8             = 0;
+static int32_t  s_smoothed_temp           = 0;
+static uint32_t s_consecutive_glitches    = 0;
 static uint32_t s_total_glitches_rejected = 0;
-static bool s_initialized = false;
-static bool s_has_first_sample = false;
+static bool     s_initialized             = false;
+static bool     s_has_first_sample        = false;
 
 static int32_t read_board_temp_comp(void) {
     char buf[32];
@@ -41,7 +42,6 @@ static int32_t read_board_temp_comp(void) {
 }
 
 void virtual_synth_reset_default(void) {
-
     s_weights.weight_batt    = 544;
     s_weights.weight_pa0     = -157;
     s_weights.weight_pa1     = -724;
@@ -58,6 +58,7 @@ void virtual_synth_init(void) {
 
     s_dynamic_board_comp      = read_board_temp_comp();
     s_last_valid_raw          = 0;
+    s_smoothed_q8             = 0;
     s_smoothed_temp           = 0;
     s_consecutive_glitches    = 0;
     s_total_glitches_rejected = 0;
@@ -127,14 +128,41 @@ uint32_t virtual_synth_get_glitch_count(void) {
     return s_total_glitches_rejected;
 }
 
+void virtual_synth_sync_smoothed(int32_t corrected_mc) {
+    if (corrected_mc < -10000) corrected_mc = -10000;
+    if (corrected_mc > 110000) corrected_mc = 110000;
+    s_smoothed_temp    = corrected_mc;
+    s_smoothed_q8      = (int64_t)corrected_mc * 256LL;
+    s_last_valid_raw   = corrected_mc;
+    s_has_first_sample = true;
+}
+
+static bool has_corrupted_negative_weight_channel(const sensor_snapshot_t *snap) {
+    if (s_weights.weight_batt < 0 && !(snap->valid_mask & SENSOR_VALID_BATT_ANY)) return true;
+    if (s_weights.weight_pa0  < 0 && !(snap->valid_mask & SENSOR_VALID_PA0))      return true;
+    if (s_weights.weight_pa1  < 0 && !(snap->valid_mask & SENSOR_VALID_PA1))      return true;
+    if (s_weights.weight_quiet < 0 && !(snap->valid_mask & SENSOR_VALID_QUIET))   return true;
+    if (s_weights.weight_charger < 0 && !(snap->valid_mask & SENSOR_VALID_CHG0))  return true;
+    if (s_weights.weight_wifi < 0 && !(snap->valid_mask & SENSOR_VALID_WIFI))     return true;
+    if (s_weights.weight_cpu  < 0 && !(snap->valid_mask & SENSOR_VALID_CPU))      return true;
+    return false;
+}
+
 int32_t virtual_synth_compute(const sensor_snapshot_t *snap) {
     if (!snap || !s_initialized) return 38000;
 
     int32_t raw_calc = 0;
 
-    if (!snap->sensor_health_ok) {
-        int32_t max_base = (snap->temp_battery > snap->temp_quiet) ? snap->temp_battery : snap->temp_quiet;
-        raw_calc = max_base + 1000;
+    if (!snap->sensor_health_ok || has_corrupted_negative_weight_channel(snap)) {
+
+        bool batt_ok  = (snap->valid_mask & SENSOR_VALID_BATT_ANY) != 0;
+        bool quiet_ok = (snap->valid_mask & SENSOR_VALID_QUIET) != 0;
+        if (batt_ok && quiet_ok) {
+            raw_calc = (snap->temp_battery * 6 + snap->temp_quiet * 4) / 10 + s_dynamic_board_comp;
+        } else {
+            int32_t max_base = (snap->temp_battery > snap->temp_quiet) ? snap->temp_battery : snap->temp_quiet;
+            raw_calc = max_base + 1000;
+        }
     } else {
         int64_t sum = 0;
         sum += (int64_t)snap->temp_battery  * s_weights.weight_batt;
@@ -156,6 +184,7 @@ int32_t virtual_synth_compute(const sensor_snapshot_t *snap) {
         s_has_first_sample = true;
         s_last_valid_raw   = raw_calc;
         s_smoothed_temp    = raw_calc;
+        s_smoothed_q8      = (int64_t)raw_calc * 256LL;
         return s_smoothed_temp;
     }
 
@@ -181,7 +210,11 @@ int32_t virtual_synth_compute(const sensor_snapshot_t *snap) {
         s_last_valid_raw = raw_calc;
     }
 
-    s_smoothed_temp = (accepted_raw + 3 * s_smoothed_temp) / 4;
+    int64_t raw_q8 = (int64_t)accepted_raw * 256LL;
+    int64_t num_q8 = raw_q8 + 3LL * s_smoothed_q8;
+    s_smoothed_q8  = (num_q8 >= 0) ? ((num_q8 + 2LL) / 4LL) : ((num_q8 - 2LL) / 4LL);
+    s_smoothed_temp = (int32_t)((s_smoothed_q8 >= 0) ? ((s_smoothed_q8 + 128LL) / 256LL)
+                                                     : ((s_smoothed_q8 - 128LL) / 256LL));
     return s_smoothed_temp;
 }
 

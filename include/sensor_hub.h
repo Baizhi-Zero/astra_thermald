@@ -69,7 +69,7 @@ int sensor_hub_init(void);
 
 int sensor_hub_sample(sensor_snapshot_t *snap);
 
-int32_t sensor_hub_cross_validate(sensor_snapshot_t *snap, int32_t computed_virt_temp);
+int32_t sensor_hub_cross_validate(sensor_snapshot_t *snap, int32_t computed_virt_temp, bool *out_corrected);
 
 void sensor_hub_deinit(void);
 

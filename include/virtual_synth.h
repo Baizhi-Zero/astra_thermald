@@ -32,6 +32,8 @@ int virtual_synth_load_config(const parsed_virtual_sensor_t *vs);
 
 int32_t virtual_synth_compute(const sensor_snapshot_t *snap);
 
+void virtual_synth_sync_smoothed(int32_t corrected_mc);
+
 int32_t virtual_synth_get_smoothed(void);
 
 uint32_t virtual_synth_get_glitch_count(void);

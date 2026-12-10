@@ -21,6 +21,7 @@ typedef struct {
     char sensor[64];
     char device[64];
     int polling_ms;
+    bool is_composite;
     int num_tiers;
     int32_t trig[MAX_TIERS];
     int32_t clr[MAX_TIERS];
@@ -34,6 +35,7 @@ typedef struct {
     char device[64];
     int polling_ms;
     int reverse;
+    bool is_composite;
     int num_tiers;
     int32_t trig[MAX_TIERS];
     int32_t clr[MAX_TIERS];
